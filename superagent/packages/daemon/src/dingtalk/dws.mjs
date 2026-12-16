@@ -2,15 +2,22 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import { once } from 'node:events';
-import { lstat, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
+import { imageSize } from 'image-size';
 import { spawn } from '../platform/index.mjs';
 import { sanitizeNonArkChildEnv, terminateProcessTree } from '../process-utils.mjs';
 import { safeError } from '../logger.mjs';
 import { applyDwsEnv } from '../dws-env.mjs';
 import { preparePrivateDirectory } from '../private-temp.mjs';
+import { MAX_INLINE_IMAGE_FILE_BYTES } from '../inline-images.mjs';
+import { dwsImageAttachments, dwsResourceKind } from './events.mjs';
+
+import { validDirectRoute } from './direct.mjs';
+import { dingTalkIdValue, DWS_DIRECT } from './ids.mjs';
+import { acceptedCard, buildFoldedReply, cardCreateArgs, cardFinishArgs, checkCreatePreview, checkFinished, normalizeDingTalkMarkdown } from './folded-reply.mjs';
 
 export const DWS_EVENT = 'user_im_message_receive_group';
 export const DWS_ALL_GROUPS = 'user_im_message_receive_group_all';
@@ -22,6 +29,8 @@ const STOP_TIMEOUT_MS = 3_800;
 const STOP_COMMAND_TIMEOUT_MS = 1_200;
 const STOP_TERM_MS = 1_500;
 const STOP_KILL_MS = 3_200;
+const DIRECT_START_QUEUE_LIMIT = 64;
+const DIRECT_START_QUEUE_BYTES = 512 * 1024;
 
 function dwsEnv(config) {
   return applyDwsEnv(sanitizeNonArkChildEnv(process.env), {
@@ -53,6 +62,17 @@ export async function queryDws(registry, config, args, timeoutMs, cwd) {
   return page;
 }
 
+// Unlike +messages-mget, the native leaf exposes the platform's @ target ids.
+export async function dwsSelfMention(registry, config, { group, message, sender, timeoutMs }) {
+  const page = await queryDws(registry, config, ['message', 'list-by-ids', '--msg-ids', message], timeoutMs);
+  const rows = page.result?.messages;
+  if (!Array.isArray(rows)) return false;
+  const matches = rows.filter(item => item?.openMessageId === message &&
+    item.openConversationId === group && item.senderOpenDingTalkId === sender);
+  const targets = matches.length === 1 && matches[0].atOpenDingTalkIds;
+  return Array.isArray(targets) && targets.includes(config.selfOpenId);
+}
+
 function dwsMediaMessage(page, group, message) {
   const found = page.messages?.find(item => item.messageId === message);
   if (!found) throw new Error('DingTalk attachment message was not found');
@@ -60,14 +80,26 @@ function dwsMediaMessage(page, group, message) {
   return found;
 }
 
+async function dwsVerifiedImageType(saved, size) {
+  if (size <= 0 || size > MAX_INLINE_IMAGE_FILE_BYTES) throw new Error('DingTalk image exceeds the inline size limit or is empty');
+  let type;
+  try { ({ type } = imageSize(await readFile(saved))); } catch {}
+  const mime = { jpg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp' }[type];
+  if (!mime) throw new Error('DingTalk image download was not a supported image');
+  return mime;
+}
+
 export async function downloadDwsMedia(registry, config, { group, message, tempDir, timeoutMs }) {
   const args = ['+messages-mget', '--msg-ids', message, '--no-reactions', '--no-threads'];
   const deadline = Date.now() + timeoutMs;
   // The lookup has no group selector. Check the message before downloading.
   const lookup = dwsMediaMessage(await queryDws(registry, config, args, timeoutMs), group, message);
-  const ids = new Set((lookup.resourceRefs ?? []).filter(ref => ref.resourceIdType === 'fileId')
-    .map(ref => ref.resourceId));
-  if (!ids.size) throw new Error('DingTalk message has no downloadable file');
+  const imageIds = new Set(dwsImageAttachments(lookup.text).map(x => x.id));
+  const ids = new Map((lookup.resourceRefs ?? []).flatMap(ref => {
+    const kind = dwsResourceKind(ref, imageIds);
+    return kind ? [[ref.resourceId, kind]] : [];
+  }));
+  if (!ids.size) throw new Error('DingTalk message has no downloadable file or image');
   const root = preparePrivateDirectory(tempDir);
   const directory = await mkdtemp(path.join(preparePrivateDirectory(path.join(root, 'dingtalk-media')), 'download-'));
   try {
@@ -88,16 +120,18 @@ export async function downloadDwsMedia(registry, config, { group, message, tempD
       if (entry.messageId && entry.messageId !== message) {
         throw new Error('DingTalk download returned a resource from another message');
       }
-      if (!ids.delete(entry.resourceId)) continue;
+      const kind = ids.get(entry.resourceId);
+      if (!kind) continue;
+      ids.delete(entry.resourceId);
       const saved = path.resolve(directory, entry.localPath);
       const stat = await lstat(saved);
       if (!stat.isFile() || path.dirname(await realpath(saved)) !== output || stat.size !== entry.sizeBytes) {
         throw new Error('DingTalk download did not return a complete local file');
       }
       const name = path.basename(saved);
-      media.push({ path: saved, name, kind: 'file',
-        mime_type: path.extname(name).toLowerCase() === '.pdf' ? 'application/pdf' : 'application/octet-stream',
-        size: stat.size });
+      const mime_type = kind === 'image' ? await dwsVerifiedImageType(saved, stat.size)
+        : path.extname(name).toLowerCase() === '.pdf' ? 'application/pdf' : 'application/octet-stream';
+      media.push({ path: saved, name, kind, mime_type, size: stat.size });
     }
     if (ids.size) throw new Error('DingTalk DWS attachment download was incomplete');
     return { media };
@@ -121,8 +155,24 @@ export class DwsSubscription {
   }
 
   start(groups) {
-    if (this.config.allGroups) this.subscribe(null);
-    else for (const group of groups) this.subscribe(group);
+    this.startTargets(this.config.allGroups ? [null] : groups);
+  }
+
+  startDirect(peer) {
+    if (this.config.sendAs !== 'user' || !dingTalkIdValue(peer) || peer === this.config.selfOpenId ||
+        peer !== this.config.directPeerOpenId) throw new Error('Invalid DingTalk direct peer');
+    this.startTargets([null], peer);
+  }
+
+  get ready() {
+    return !this.ended && !this.downSince && this.children.size > 0 &&
+      [...this.children.values()].every(entry => entry.subscription);
+  }
+
+  startTargets(targets, peer) {
+    if (this.healthTimer || this.ended) throw new Error('DingTalk already subscribed');
+    this.directPeer = peer;
+    for (const target of targets) this.subscribe(target);
     this.healthTimer = setInterval(() => {
       if (this.checking || this.ended) return;
       this.checking = true;
@@ -135,8 +185,8 @@ export class DwsSubscription {
     const ready = [...this.children.values()].flatMap(({ subscription }) => subscription ? [subscription] : []);
     if (!ready.length) return;
     const { allGroups } = this.config;
-    const event = allGroups ? DWS_ALL_GROUPS : DWS_EVENT;
-    let healthy = false;
+    const event = this.directPeer ? DWS_DIRECT : allGroups ? DWS_ALL_GROUPS : DWS_EVENT;
+    let problem = 'status unavailable';
     try {
       const status = await runDwsJson(this.registry, this.config,
         ['event', 'status', '--event', event], { timeoutMs: 12_000, operation: 'event status' });
@@ -145,41 +195,42 @@ export class DwsSubscription {
       if (live && (!live.bus || !Array.isArray(live.consumers) || typeof live.source_state?.state !== 'string')) {
         throw new Error('DWS status returned an invalid live transport shape');
       }
-      healthy = ['connected', 'idle'].includes(live?.source_state?.state) && ready.every(({ busPID, id }) =>
-        live.bus.pid === busPID && live.consumers.some((consumer) => consumer.subscribe_id === id));
+      const state = live?.source_state?.state;
+      if (!live) problem = 'no local event bus';
+      else if (ready.some(({ busPID }) => live.bus.pid !== busPID)) problem = 'event bus changed';
+      else if (ready.some(({ id }) => !live.consumers.some((consumer) => consumer.subscribe_id === id))) {
+        problem = 'consumer missing from event bus';
+      } else if (state === 'connected' || state === 'idle') problem = null;
+      else if (state === 'degraded' || state === 'reconnecting') problem = 'event bus ' + state;
+      else problem = 'event source not ready';
     } catch (error) {
       this.logger.warn('dingtalk_dws_status_unavailable', { error: safeError(error) });
     }
     if (this.ended) return;
-    if (healthy) {
+    if (problem === null) {
       this.downSince = null;
       if (ready.length === this.children.size) this.onHealthy();
       return;
     }
     this.downSince ??= Date.now();
-    if (Date.now() - this.downSince >= DOWN_LIMIT_MS) this.fail('DingTalk DWS transport stayed unavailable');
+    if (Date.now() - this.downSince >= DOWN_LIMIT_MS) {
+      this.fail('DingTalk DWS transport stayed unavailable: ' + problem);
+    }
   }
 
   subscribe(group) {
     const { cliBin, profile } = this.config;
-    const event = group === null ? DWS_ALL_GROUPS : DWS_EVENT;
+    const event = this.directPeer ? DWS_DIRECT : group === null ? DWS_ALL_GROUPS : DWS_EVENT;
+    const target = this.directPeer ? ['--open-dingtalk-id', this.directPeer] : group === null ? [] : ['--group', group];
     const child = this.registry.register(spawn(cliBin, [
       '--profile', profile, 'event', 'consume', event,
-      ...(group === null ? [] : ['--group', group]), '--flatten', '-f', 'ndjson', '--ttl', '0',
+      ...target, '--flatten', '-f', 'ndjson', '--ttl', '0',
     ], { env: dwsEnv(this.config), detached: this.registry.detached, stdio: ['pipe', 'pipe', 'pipe'] }));
     const entry = { timer: setTimeout(() => this.fail('DingTalk DWS subscription did not become ready'), START_TIMEOUT_MS) };
     entry.timer.unref();
     this.children.set(child, entry);
-    createInterface({ input: child.stderr }).on('line', (line) => {
-      if (this.ended || !line.startsWith(`[event] ready event_key=${event} `)) return;
-      const match = / bus_pid=(\d+) subscribe_id=(\S+)/.exec(line);
-      if (!match) return;
-      entry.subscription = { busPID: Number(match[1]), id: match[2] };
-      clearTimeout(entry.timer);
-      this.logger.info('dingtalk_dws_subscription_ready');
-    });
-    createInterface({ input: child.stdout }).on('line', (line) => {
-      if (this.ended || !line.trim()) return;
+    let startupLines = [], startupBytes = 0;
+    const emitLine = (line) => {
       let raw;
       try {
         raw = JSON.parse(line);
@@ -187,7 +238,39 @@ export class DwsSubscription {
         this.logger.warn('dingtalk_dws_event_rejected');
         return;
       }
-      this.onEvent(raw, group ?? raw?.conversation_id);
+      this.onEvent(raw, group ?? raw?.conversation_id, entry.subscription?.id);
+    };
+    createInterface({ input: child.stderr }).on('line', (line) => {
+      if (this.ended || !line.startsWith(`[event] ready event_key=${event} `)) return;
+      const match = / bus_pid=(\d+) subscribe_id=(\S+)/.exec(line);
+      if (!match) return;
+      entry.subscription = { busPID: Number(match[1]), id: match[2] };
+      clearTimeout(entry.timer);
+      this.logger.info(this.directPeer ? 'dingtalk_direct_subscription_ready' : 'dingtalk_dws_subscription_ready');
+      // stdout and stderr can be observed in either order. Queued events
+      // pass through the same route and identity checks as subsequent events.
+      const pending = startupLines;
+      startupLines = [];
+      startupBytes = 0;
+      for (const queued of pending) {
+        if (this.ended) break;
+        emitLine(queued);
+      }
+    });
+    createInterface({ input: child.stdout }).on('line', (line) => {
+      if (this.ended || !line.trim()) return;
+      if (this.directPeer && !entry.subscription) {
+        const bytes = Buffer.byteLength(line);
+        if (startupLines.length >= DIRECT_START_QUEUE_LIMIT ||
+            startupBytes + bytes > DIRECT_START_QUEUE_BYTES) {
+          this.fail('DingTalk direct subscription startup buffer overflowed');
+          return;
+        }
+        startupLines.push(line);
+        startupBytes += bytes;
+        return;
+      }
+      emitLine(line);
     });
     child.stdin.on('error', () => {});
     child.once('error', (error) => this.fail(`DingTalk DWS process could not start: ${safeError(error)}`));
@@ -263,22 +346,47 @@ const INLINE_IMAGE = /!\[([^\]]*)\]\(\s*(?:<([^>\r\n]+)>|([^\s)]+))(?:[ \t]+"[^"
 const REMOTE_IMAGE = /^(?:https?:\/\/|mediaid:.)|^[@$][^/\\]+$/i;
 
 export function markdownForDws(text) {
-  return text.replace(INLINE_IMAGE, (whole, alt, angleTarget, target) =>
+  return normalizeDingTalkMarkdown(text).replace(INLINE_IMAGE, (whole, alt, angleTarget, target) =>
     REMOTE_IMAGE.test(angleTarget ?? target) ? whole : alt);
 }
 
 // Reuse the Core action's idempotency key and the CLI's delivery receipt.
 // A failed or uncertain send is handed back to the existing Core Outbox.
-export async function sendDws(registry, config, { group, message, text, file, key, cwd, timeoutMs }) {
+export async function sendDws(registry, config, { group, message, text, file, key, cwd, timeoutMs, mentions = [], atAll = false }) {
+  const ids = [...new Set(mentions.map(mention => mention.id))];
+  if (ids.length > 10 || ids.some(id => !dingTalkIdValue(id)) || (ids.length && (message || file))) {
+    throw new Error('DingTalk mentions require a new Markdown group message and verified member IDs');
+  }
+  if (atAll && (config.sendAs !== 'user' || !group || message || file || ids.length)) {
+    throw new Error('DingTalk @all requires one new Markdown group message, without individual mentions');
+  }
+  if (!file && /<@[^>]*>|<\s*a\b[^>]*\batId\s*=/iu.test(text)) throw new Error('Use structured group mentions rather than inline DingTalk IDs');
   const command = message ? '+messages-reply' : '+messages-send';
   const bodyArgs = message ? ['--message-id', message, '--content', '-', '--body-stdin']
     : file ? ['--file', path.basename(file)] : ['--markdown', '-', '--body-stdin'];
   const body = file ? undefined : message ? text : markdownForDws(text);
-  const args = ['chat', command, '--as', 'user', '--group', group,
-    ...bodyArgs, ...(file ? [] : ['--idempotency-key', key, '--wait-delivery']), '--yes'];
+  const marked = ids.length ? ids.map(id => '<@' + id + '>').join(' ') + '\n\n' + body : body;
+  const args = ['chat', command, '--as', 'user', '--group', group, ...bodyArgs,
+    ...(ids.length ? ['--at-open-dingtalk-ids', ids.join(',')] : []),
+    ...(atAll ? ['--at-all'] : []),
+    ...(file ? [] : ['--idempotency-key', key, '--wait-delivery'])];
   const deadline = Date.now() + timeoutMs;
-  const output = await runDwsJson(registry, config, args, {
-    cwd: file ? path.dirname(file) : cwd, timeoutMs, input: body, operation: 'send (delivery unconfirmed)',
+  if (atAll) {
+    const preview = await runDwsJson(registry, config, [...args,'--dry-run'], {
+      cwd, timeoutMs:Math.min(timeoutMs,8000), input:marked, operation:'query',
+    });
+    const item = preview?.actions?.[0];
+    if (preview?.dry_run !== true || preview.executed !== false || preview.actions?.length !== 1 ||
+        preview.actionCount !== 1 || preview.failedCount !== 0 || item?.tool !== 'send_personal_message' ||
+        item.arguments?.openConversationId !== group || item.arguments?.msgType !== 'markdown' ||
+        item.arguments?.atAll !== true || item.arguments?.uuid !== key) {
+      throw new Error('DingTalk @all preview did not confirm the exact group, format and reminder; no message sent');
+    }
+    if (deadline - Date.now() < 1500) throw new Error('DingTalk @all preview exhausted the time budget; no message sent');
+  }
+  const output = await runDwsJson(registry, config, [...args,'--yes'], {
+    cwd: file ? path.dirname(file) : cwd, timeoutMs:Math.max(1,deadline-Date.now()), input: marked,
+    operation: 'send (delivery unconfirmed)',
   });
   if (file) {
     return confirmFileDelivery(registry, config, group, output?.sendReceipt, deadline);
@@ -286,6 +394,74 @@ export async function sendDws(registry, config, { group, message, text, file, ke
   const response = output?.data ?? output;
   const id = response?.openMessageId ?? response?.messageId;
   if (response?.deliveryStatus !== 'delivered' || !id) throw new Error('DingTalk DWS did not confirm delivery');
+  return id;
+}
+
+export const dwsNotSubmitted = reason => ({ delivery_state: 'not_submitted', reason });
+
+export async function sendDwsFolded(registry, config, { group, route, quote, text, key, cwd, timeoutMs, force = false, sections, visible = false }) {
+  const card = buildFoldedReply(text, { force, sections, visible });
+  if (card.kind !== 'folded-card') return dwsNotSubmitted('card_format_unsupported');
+  return sendDwsCard(registry, config, { group, route, quote, key, cwd, timeoutMs, card });
+}
+
+async function sendDwsCard(registry, config, options) {
+  const delivery = await createDwsCard(registry, config, options);
+  if (delivery.delivery_state === 'not_submitted') return delivery;
+  const { created, invoke, deadline } = delivery;
+  const finish = cardFinishArgs(created.bizId, options.card.surfaceId, options.card.bodyIds);
+  if (deadline <= Date.now()) throw new Error('DingTalk card completion timed out; do not resend');
+  checkFinished(await invoke([...finish.args,'--yes'], finish.input, 'query'), created.bizId);
+  return created;
+}
+
+async function createDwsCard(registry, config, { group, route, quote, key, cwd, timeoutMs, card }) {
+  if (config.sendAs !== 'user' || typeof key !== 'string' || key.trim() === '' ||
+      ((group !== undefined) === (route !== undefined)) || (route &&
+      (!validDirectRoute(route) || route.peerOpenId !== config.directPeerOpenId ||
+       route.selfOpenId !== config.selfOpenId || route.tenantId !== config.tenantId))) {
+    throw new Error('DingTalk card route is not authorized');
+  }
+  const target = { group, peer:route?.peerOpenId, conversationId:route?.conversationId, quote, card };
+  const args = cardCreateArgs(target);
+  const deadline = Date.now() + timeoutMs;
+  const invoke = (args, input, operation) => runDwsJson(registry, config, args, {
+    cwd, input, operation, timeoutMs:Math.max(1, deadline - Date.now()),
+  });
+  // A failed preview cannot have written anything; keep the previous reply path.
+  try { checkCreatePreview(await invoke([...args,'--dry-run'], card.input, 'query'), target); }
+  catch { return dwsNotSubmitted('card_preview_failed'); }
+  if (deadline - Date.now() < 1500) return dwsNotSubmitted('card_time_budget');
+  // Core marks this action non-idempotent before this call. Never create again
+  // or fall back to Markdown if the provider may already have accepted it.
+  const created = acceptedCard(await invoke([...args,'--yes'], card.input, 'query'), target);
+  return { created, invoke, deadline };
+}
+
+export async function sendDwsDirect(registry, config, { route, text, key, cwd, timeoutMs }) {
+  if (!validDirectRoute(route) || config.sendAs !== 'user' || route.peerOpenId !== config.directPeerOpenId ||
+      route.selfOpenId !== config.selfOpenId || route.tenantId !== config.tenantId ||
+      typeof key !== 'string' || !key.trim() || typeof text !== 'string' || !text.trim()) {
+    throw new Error('DingTalk private route is not authorized');
+  }
+  const deadline = Date.now() + timeoutMs;
+  const result = await runDwsJson(registry, config, ['chat', '+messages-send', '--as', 'user',
+    '--open-dingtalk-id', route.peerOpenId, '--markdown', '-', '--body-stdin', '--idempotency-key', key,
+    '--wait-delivery', '--yes'], { cwd, timeoutMs, input: markdownForDws(text), operation: 'direct send (delivery unconfirmed)' });
+  const response = result?.data ?? result;
+  const id = response?.openMessageId ?? response?.messageId;
+  if (response?.deliveryStatus !== 'delivered' || !dingTalkIdValue(id) ||
+      (response.openConversationId && response.openConversationId !== route.conversationId)) {
+    throw new Error('DingTalk DWS did not confirm private delivery');
+  }
+  if (response.openConversationId !== route.conversationId) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error('DingTalk private delivery could not be verified before the deadline; do not resend');
+    const page = await queryDws(registry, config, ['message', 'list-by-ids', '--msg-ids', id], Math.min(remaining, 3500));
+    const matches = page?.result?.messages?.filter(row => row?.openMessageId === id &&
+      row.openConversationId === route.conversationId && row.senderOpenDingTalkId === route.selfOpenId);
+    if (matches?.length !== 1) throw new Error('DingTalk DWS did not confirm the private conversation');
+  }
   return id;
 }
 

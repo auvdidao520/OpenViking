@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import { CONTENT_PROPERTIES } from './content.mjs';
+import { MAX_FOLD_SECTIONS } from '../dingtalk/folded-reply.mjs';
 
 // One tool surface for every runtime. The MCP adapter relays these definitions
 // and calls to the Core; it neither validates nor executes.
@@ -86,7 +87,7 @@ const IDEMPOTENCY = {
 const MENTIONS = {
   mention_names: {
     type: 'array', maxItems: 10, items: { type: 'string', minLength: 1, maxLength: 100 },
-    description: 'Lark and Slack: member display names to @mention, exactly as in from= metadata or trusted tool results; resolved through the chat roster (Slack: people seen in that chat or returned by list_chat_members). Write "@Name" in the text to place a mention inline. Prefer this over mention_user_ids and never guess.',
+    description: 'Member display names to @mention. For Lark or Slack, write @Name in the text for inline placement. For a new DingTalk group message, pass the exact group nickname here and omit any manual @ from the text; the roster is checked and native mentions are prepended. Never guess.',
   },
   mention_user_ids: {
     type: 'array', maxItems: 10, items: { type: 'string', pattern: '^(?:ou_[A-Za-z0-9_-]{8,}|[UW][A-Z0-9]{8,})$' },
@@ -117,16 +118,28 @@ const TASK_IDS = {
     description: 'The tasks whose [task report] this delivery relays or settles (task= values). Only for reports; leave it out otherwise.' },
 };
 
+const FOLD_SECTIONS = {
+  type: 'array', minItems: 1, maxItems: MAX_FOLD_SECTIONS,
+  items: schema({
+    title: { type: 'string', minLength: 1, maxLength: 46 },
+    markdown: { type: 'string', minLength: 1, maxLength: 6000 },
+  }, ['title','markdown']),
+  description: 'DingTalk only. Use markdown for the visible answer and put independently useful details into separate titled fold_sections. Choose the number by topic, not by length. Omit for a simple reply. In Lark use only for the bound owner\'s explicit request to post a card to a verified DingTalk group.',
+};
+
 export const TOOLS = [
   {
     name: 'send_message',
     action: 'message.send',
     title: 'Send a message to a chat',
-    description: 'Start one new bot message in a chat, outside any thread: exactly one of markdown, file_path, file_key, sticker, card, or choices. Use a full chat id from daemon-authenticated metadata or list_chats. Never answer a thread= message with it: reply to its message_id= with reply_in_thread instead. choices returns immediately; the answer arrives later as authenticated card input. The decision must be a chat message; a non-chat event (email, calendar, issue, ...) can only notify_owner. Follow the system\'s decision and task-report delivery protocols, only when the user asked for the delivery or a requested follow-up is due.',
+    description: 'Start one new bot message in a chat, outside any thread: exactly one of markdown, file_path, file_key, sticker, card, or choices. In DingTalk use this for explicitly requested new group posts and for rich Markdown without a quote. Use fold_sections for a folded card: keep the answer visible in markdown and choose sections by topic. To @ a group member use mention_names. A failed send is not permission to reply to an older message. Use a full chat id from daemon-authenticated metadata or list_chats. Never answer a thread= message with it: reply to its message_id= with reply_in_thread instead. choices returns immediately; the answer arrives later as authenticated card input. The decision must be a chat message; a non-chat event (email, calendar, issue, ...) can only notify_owner. Follow the system\'s decision and task-report delivery protocols, only when the user asked for the delivery or a requested follow-up is due.',
     inputSchema: schema({
       source: SOURCE,
       chat_id: { type: 'string', pattern: ID, description: 'Full chat id (the chat= value). Never guess or shorten.' },
       ...CONTENT_PROPERTIES, ...MENTIONS,
+      fold_sections: FOLD_SECTIONS,
+      mention_all: { type:'boolean', description:'DingTalk new Markdown group post only. Set true only when the bound owner explicitly requests a real @all, @\u6240\u6709\u4eba, @\u5168\u4f53\u6210\u5458 or @\u5168\u5458 in the request and identifies the group. Use explicit source and verified chat_id. Never combine with individual mentions, cards or files, replace it with wording, or retry without the reminder.' },
+      dingtalk_folded: { type: 'boolean', description: 'Set true only when the bound owner explicitly asks from Lark to post a folded card to a specific DingTalk group. Use source, the verified destination chat_id and markdown (not raw card JSON). If this fails, report the error; do not send Markdown instead.' },
       ...DELIVERY_FIELDS, idempotency_key: IDEMPOTENCY, ...INTERIM,
     }, ['chat_id', 'decision_id']),
     workersInput: TASK_IDS,
@@ -152,11 +165,12 @@ export const TOOLS = [
     name: 'reply_message',
     action: 'message.reply',
     title: 'Reply to a message',
-    description: 'Reply as the bot to one message with exactly one of markdown, file_path, file_key, sticker, card, or choices. Lark and Slack: set reply_in_thread to continue or start its thread (on Slack a reply to a message inside a thread always stays in it); for a card action, message_id is its card= id. A mail (source=email) is never answered directly: your markdown becomes a draft the owner confirms in their direct chat on the primary IM (a card on Lark, a numbered message elsewhere), and it is sent only if the owner confirms it there, possibly after editing it. Follow the system\'s decision and task-report delivery protocols, only when the user asked for the delivery or a requested follow-up is due.',
+    description: 'Reply as the bot to one message with exactly one of markdown, file_path, file_key, sticker, card, or choices. In DingTalk use this only within the decision conversation. Unformatted group quotes are plain text. Structured Markdown in a final group quote can render as a card that still quotes the same message. For a folded group reply, keep the answer visible in markdown and put independently useful details into fold_sections. For an explicitly requested new group post, use send_message instead; never quote an unrelated message. Lark and Slack: set reply_in_thread to continue or start its thread (on Slack a reply to a message inside a thread always stays in it); for a card action, message_id is its card= id. A mail (source=email) is never answered directly: your markdown becomes a draft the owner confirms in their direct chat on the primary IM (a card on Lark, a numbered message elsewhere), and it is sent only if the owner confirms it there, possibly after editing it. Follow the system\'s decision and task-report delivery protocols, only when the user asked for the delivery or a requested follow-up is due.',
     inputSchema: schema({
       source: SOURCE,
       message_id: { type: 'string', pattern: ID, description: 'Full message id (message_id= or card=) to reply to. Never guess or shorten.' },
       ...CONTENT_PROPERTIES, ...MENTIONS,
+      fold_sections: FOLD_SECTIONS,
       reply_in_thread: { type: 'boolean', default: false, description: 'Lark and Slack: reply inside the message thread. Set it on every reply to a message that has thread=.' },
       ...DELIVERY_FIELDS, idempotency_key: IDEMPOTENCY, ...INTERIM,
     }, ['message_id', 'decision_id']),

@@ -30,6 +30,8 @@ import { larkMessageReads } from '../conversation-policy.mjs';
 import { RouterToolBudget } from '../router-tool-budget.mjs';
 import { getRuntimeDefinition, modelIdProblem, modelIdSymbols, staticModelRuntime } from '../runtime-catalog.mjs';
 import { updateListenFile } from '../listen-config.mjs';
+import { isDingTalkGroupMessage, prepareRequiredDingTalkFold, selectDingTalkReplyPresentation } from '../dingtalk/folded-reply.mjs';
+import { dingTalkIdValue } from '../dingtalk/ids.mjs';
 
 const NO_ACTION = 'No action was taken.';
 // Replies to bot messages in one chat/thread with no person writing there,
@@ -1298,7 +1300,7 @@ export class ActionService {
       if (!spec.content?.includes(content.type)) throw blocked('unsupported', `${connector} cannot send ${content.type} messages here. ${NO_ACTION}`);
       const video = content.type === 'file' && this.manifest(connector)?.name === 'lark' ? unsendableVideoError(content.payload.path) : null;
       if (video) throw blocked('unsupported', `${video.message} ${NO_ACTION}`);
-      const mentions = await this.mentions(input, spec, chatId, connector);
+      const mentions = await this.mentions(input, spec, chatId, connector, caller);
       if (mentions.length > 0) {
         content.payload.mentions = mentions;
         content.canonical = [...content.canonical, mentions];
@@ -1323,11 +1325,31 @@ export class ActionService {
     }
   }
 
-  async mentions(input, spec, chatId, connector) {
+  async mentions(input, spec, chatId, connector, caller) {
     const ids = input.mention_user_ids ?? [];
     const names = input.mention_names ?? [];
     if (ids.length === 0 && names.length === 0) return [];
     if (!spec.mentions) throw blocked('unsupported', `mentions are not supported on this connector or target. ${NO_ACTION}`);
+    if (this.manifest(connector)?.name === 'dingtalk') {
+      if (!/^dtc_[A-Za-z0-9_-]+$/.test(chatId ?? '') || ids.length || input.markdown === undefined) {
+        throw blocked('invalid_mentions', 'DingTalk mentions require a new Markdown group message with exact mention_names. ' + NO_ACTION);
+      }
+      const result = await this.query(caller, 'chat.members.list', { source:connector, chat_id:chatId, limit:100, prefer_native_names:true, mention_names:names }, { chatId });
+      if (!Array.isArray(result?.members) || result.has_more !== false) {
+        throw blocked('invalid_mentions', 'DingTalk group roster is incomplete; no mention was sent. ' + NO_ACTION);
+      }
+      const resolved = new Map();
+      for (const requested of names) {
+        const name = requested.trim();
+        const matches = result.members.filter(member => member?.is_bot === false && member.deleted !== true
+          && dingTalkIdValue(member.user_id) && [member.name, ...(member.aliases ?? [])].includes(name));
+        if (!name || matches.length !== 1) {
+          throw blocked('invalid_mentions', 'DingTalk group roster did not match exactly one member. ' + NO_ACTION);
+        }
+        resolved.set(matches[0].user_id, { id:matches[0].user_id });
+      }
+      return [...resolved.values()];
+    }
     const mentions = new Map(ids.map((id) => [id, { id }]));
     if (names.length > 0 && this.manifest(connector)?.name !== 'lark') {
       // The Connector resolves a name against the people it showed the model there.
@@ -1345,7 +1367,7 @@ export class ActionService {
   }
 
   async deliver({
-    caller, connector, action, input, key, summary, scope, fence = null, inboundSeq = null, metadata = {}, final = true,
+    caller, connector, action, input, key, summary, scope, fence = null, inboundSeq = null, metadata = {}, final = true, retryUncertain = true,
   }) {
     // Preparing the content may have awaited (a mention lookup), and a newer
     // message or a runtime switch could have landed meanwhile. Re-check right
@@ -1370,7 +1392,7 @@ export class ActionService {
     const spec = this.actionSpec(connector, action, scope.chatId) ?? {};
     const reservation = this.store.reserveOutbox({
       connector, action, idempotencyKey: key, payload: input, summary,
-      caller: caller.authority ? 'agent' : 'daemon', retryUncertain: Boolean(spec.idempotent),
+      caller: caller.authority ? 'agent' : 'daemon', retryUncertain: Boolean(spec.idempotent) && retryUncertain,
       chatId: scope.chatId ?? null, threadId: scope.threadId ?? null, convKey: scope.convKey ?? null,
       inboundSeq, runtimeToken: caller.authority ?? null, metadata,
     });
@@ -1393,6 +1415,17 @@ export class ActionService {
     } catch (error) {
       this.store.settleOutbox(reservation.id, 'UNCERTAIN', { error: safeError(error) });
       throw error;
+    }
+    // Connector action results may explicitly attest that no provider write
+    // was attempted. Thrown errors/timeouts never grant this guarantee.
+    if (result?.delivery_state === 'not_submitted') {
+      if (typeof result.reason !== 'string' || !/^[a-z][a-z0-9_]{0,63}$/.test(result.reason) || Object.keys(result).length !== 2) {
+        const error = 'Connector returned an invalid delivery outcome; no retry is permitted without confirmation.';
+        this.store.settleOutbox(reservation.id, 'UNCERTAIN', { error });
+        throw blocked('uncertain_not_retried', error);
+      }
+      this.store.settleOutbox(reservation.id, 'NOT_SUBMITTED', { error: result.reason });
+      throw blocked('not_submitted', 'Delivery was not submitted (' + result.reason + '). ' + NO_ACTION);
     }
     this.store.settleOutbox(reservation.id, 'SENT', { result });
     // The agent answered in this conversation: the listen gate's grace after a
@@ -1444,6 +1477,14 @@ export class ActionService {
     }
   }
 
+  requireDingTalkFold(payload, sections) {
+    const content = prepareRequiredDingTalkFold(payload, sections);
+    if (!content) {
+      throw blocked('invalid_content', 'Use a visible Markdown summary and valid sections without images or mentions, within the DingTalk card limit. ' + NO_ACTION);
+    }
+    return content;
+  }
+
   async sendMessage(input, caller) {
     const connector = this.route(caller, 'message.send', 'actions', input.source, { chatId: input.chat_id });
     const spec = this.actionSpec(connector, 'message.send', input.chat_id);
@@ -1458,12 +1499,56 @@ export class ActionService {
       conversationKeyFor(connector, { tenant_id: fence.tenant_key, id: input.chat_id }), spec);
     this.assertStaysInThread(fence, connector, input.chat_id);
     const responseTo = this.attribution(caller, input.response_to_id, fence);
+    if (input.mention_all === true && (input.mention_names?.length || input.mention_user_ids?.length)) {
+      throw blocked('invalid_mentions', 'Use DingTalk @all or individual mentions, not both. ' + NO_ACTION);
+    }
     const content = await this.content(input, connector, 'message.send', { chatId: input.chat_id, fence, caller });
     try {
+      const sections = input.fold_sections;
+      const explicitFold = input.dingtalk_folded === true || sections !== undefined;
+      const atAll = input.mention_all === true;
+      if (atAll) {
+        const sameGroup = fence.connector_instance === connector && fence.chat_id === input.chat_id;
+        if (interim || explicitFold || !caller.authority || !input.source ||
+            this.manifest(connector)?.name !== 'dingtalk' || !/^dtc_[A-Za-z0-9_-]+$/u.test(input.chat_id) ||
+            responseTo.kind !== 'message.created' || !this.hasTurnInput(responseTo.seq) ||
+            (!sameGroup && this.manifest(responseTo.connector_instance)?.name !== 'lark') ||
+            content.payload.type !== 'markdown' || content.payload.mentions?.length) {
+          throw blocked('invalid_input', 'A real DingTalk @all requires an active request and a new Markdown group post without cards or other mentions. ' + NO_ACTION);
+        }
+        const event = normalizeEvent(JSON.parse(responseTo.event_json));
+        const text = typeof responseTo.content === 'string' ? responseTo.content : '';
+        if (event.senderType !== 'user' || !this.isOwnerEvent(event) ||
+            !/(?:[@\uFF20]\s*(?:all\b|\u6240\u6709\u4eba|\u5168\u4f53\u6210\u5458|\u5168\u5458))/iu.test(text) ||
+            /(?:\u4e0d\u8981|\u4e0d\u7528|\u522b|\u65e0\u9700)\s*[@\uFF20]/u.test(text)) {
+          throw blocked('owner_required', 'Real DingTalk @all requires an explicit request from the bound owner in this turn. ' + NO_ACTION);
+        }
+      }
+      if (explicitFold) {
+        if (interim || !caller.authority || this.manifest(connector)?.name !== 'dingtalk' ||
+            responseTo.kind !== 'message.created' || !this.hasTurnInput(responseTo.seq)) {
+          throw blocked('invalid_input', 'A folded card requires an active chat request and a DingTalk destination. ' + NO_ACTION);
+        }
+        const sameGroup = sections !== undefined && fence.connector_instance === connector && fence.chat_id === input.chat_id;
+        if (!sameGroup) {
+          if (!input.source || this.manifest(responseTo.connector_instance)?.name !== 'lark') {
+            throw blocked('invalid_input', 'Cross-channel DingTalk cards require an active Lark request and an explicit DingTalk destination. ' + NO_ACTION);
+          }
+          const event = normalizeEvent(JSON.parse(responseTo.event_json));
+          if (event.senderType !== 'user' || !this.isOwnerEvent(event)) {
+            throw blocked('owner_required', 'A folded DingTalk post from Lark is limited to the bound owner. ' + NO_ACTION);
+          }
+        }
+      }
       const result = await this.deliver({
         caller, connector, action: 'message.send',
-        input: { chat_id: input.chat_id, content: content.payload },
-        key: this.key(input.idempotency_key, 'send', connector, deliveryRef(fence), deliveryRef(responseTo), input.chat_id, content.canonical),
+        input: { chat_id: input.chat_id, content: explicitFold
+          ? this.requireDingTalkFold(content.payload, sections)
+          : atAll ? { ...content.payload, dws_at_all:true } : content.payload },
+        key: this.key(input.idempotency_key, 'send', connector, deliveryRef(fence), deliveryRef(responseTo), input.chat_id,
+          atAll ? [...content.canonical, 'dingtalk-at-all'] : sections !== undefined
+            ? [...content.canonical, sections] : explicitFold ? [...content.canonical, 'dingtalk-card'] : content.canonical),
+        retryUncertain: !explicitFold && !atAll,
         summary: content.summary,
         scope: { chatId: input.chat_id, convKey: responseTo.conv_key },
         fence,
@@ -1475,7 +1560,10 @@ export class ActionService {
       if (!result.dry_run && !interim && caller.covers.some((row) => row.seq === fence.seq)) {
         await this.clearTemporaryReaction(fence.conv_key);
       }
-      return this.deliveryResult(result, `message to chat_id=${input.chat_id}`, warning);
+      if (explicitFold && !result.dry_run && !result.card_biz_id) {
+        throw blocked('card_not_confirmed', 'No DingTalk card receipt. Do not report a card as sent or resend automatically.');
+      }
+      return this.deliveryResult(result, `${explicitFold ? 'folded DingTalk card' : 'message'} to chat_id=${input.chat_id}`, warning);
     } finally {
       content.cleanup();
     }
@@ -1519,21 +1607,43 @@ export class ActionService {
       throw blocked('unsupported', `${connector} does not support thread replies. ${NO_ACTION}`);
     }
     const fence = this.fence(input, caller);
+    const dingTalk = this.manifest(connector)?.name === 'dingtalk';
+    if (dingTalk) {
+      if (!target?.chat_id || fence.connector_instance !== connector || target.chat_id !== fence.chat_id) {
+        throw blocked('reply_target_mismatch', 'DingTalk cannot quote a message in another conversation. For an authorized new post, use send_message with the exact target chat. ' + NO_ACTION);
+      }
+    }
     // The reply lands where its target is. A target outside any chat (a mail)
     // has no chat: it never borrows the decision's.
     const chatId = target ? target.chat_id : fence.chat_id;
     const interim = this.interim(input, caller, fence, connector, target?.conv_key ?? null, spec);
     this.authorizeTimerDelivery(fence, { connector, action: 'message.reply', chatId });
-    if (spec.approval) return this.proposeReply(input, caller, connector, fence);
+    if (spec.approval && input.fold_sections === undefined) return this.proposeReply(input, caller, connector, fence);
     this.authorize(fence);
     const responseTo = this.attribution(caller, input.response_to_id, fence, { connector, messageId: input.message_id });
+    // The freshest event fences the decision. The authenticated input being
+    // answered determines presentation; it can be older in the same scope.
+    const sections = input.fold_sections;
+    const explicitFold = sections !== undefined;
+    const groupQuote = isDingTalkGroupMessage(input.message_id);
+    if (explicitFold && (!dingTalk || !groupQuote || interim || !caller.authority || spec.approval ||
+        responseTo.kind !== 'message.created' || responseTo.message_id !== input.message_id)) {
+      throw blocked('invalid_input', 'Folded sections require a final reply to the DingTalk group message being answered. ' + NO_ACTION);
+    }
+    const presentation = dingTalk && !explicitFold && !interim && caller.authority
+      ? selectDingTalkReplyPresentation(responseTo, input.message_id, input.markdown)
+      : null;
     const content = await this.content(input, connector, 'message.reply', { chatId, fence, caller });
     try {
+      const payload = explicitFold ? this.requireDingTalkFold(content.payload, sections)
+        : presentation && content.payload.type === 'markdown' ? { ...content.payload, ...presentation.flags } : content.payload;
+      const keyPart = explicitFold ? sections : presentation?.keyTag;
       const result = await this.deliver({
         caller, connector, action: 'message.reply',
-        input: { message_id: input.message_id, content: content.payload, reply_in_thread: inThread },
+        input: { message_id: input.message_id, content: payload, reply_in_thread: inThread },
         key: this.key(input.idempotency_key, 'reply', connector, deliveryRef(fence), deliveryRef(responseTo),
-          input.message_id, inThread, content.canonical),
+          input.message_id, inThread, keyPart === undefined ? content.canonical : [...content.canonical, keyPart]),
+        retryUncertain: !explicitFold && !presentation,
         summary: content.summary,
         scope: { chatId, threadId: target?.thread_id ?? null, convKey: target ? target.conv_key : responseTo.conv_key },
         fence,
@@ -1543,6 +1653,9 @@ export class ActionService {
           : interim ? { interim: true } : {},
         final: !interim,
       });
+      if (explicitFold && !result.dry_run && !result.card_biz_id) {
+        throw blocked('card_not_confirmed', 'No DingTalk card receipt. Do not report a card as sent or resend automatically.');
+      }
       const warning = this.rememberCard(content, result, {
         connector, chatId, seen: [this.store.eventByMessageId(input.message_id, connector), fence],
         replyInThread: inThread, replyTarget: input.message_id,

@@ -1411,7 +1411,7 @@ export class Store {
       let attempt = 1;
       if (existing) {
         id = number(existing.id);
-        if (existing.status !== 'UNCERTAIN' || !retryUncertain) {
+        if (existing.status !== 'NOT_SUBMITTED' && (existing.status !== 'UNCERTAIN' || !retryUncertain)) {
           return { id, claimed: false, status: existing.status,
             result: existing.result_json ? JSON.parse(existing.result_json) : null };
         }
@@ -1452,13 +1452,15 @@ export class Store {
       `).run(status, result === null ? null : JSON.stringify(result), remoteMessageId,
         error === null ? null : String(error).slice(0, 4_000), now, status, now, id);
       this.db.prepare(`UPDATE cognition_journal SET status = ?, message_id = COALESCE(?, message_id)
-        WHERE dedupe_key = ?`).run(status === 'SENT' ? 'COMMITTED' : status, remoteMessageId, `outbox:${id}`);
+        WHERE dedupe_key = ?`).run(status === 'SENT' ? 'COMMITTED' : status === 'NOT_SUBMITTED' ? 'CANCELLED' : status, remoteMessageId, `outbox:${id}`);
       this.recordActivity({
         eventKey: `outbox:${id}:${number(row.attempt_count)}:${status.toLowerCase()}`,
-        kind: status === 'SENT' ? 'delivery.sent' : 'delivery.uncertain',
+        kind: status === 'SENT' ? 'delivery.sent' : status === 'NOT_SUBMITTED' ? 'delivery.not_submitted' : 'delivery.uncertain',
         conversationKey: row.conv_key, inboundSeq: row.inbound_seq === null ? null : number(row.inbound_seq),
         outboxId: id, status, summary: status === 'SENT' ? row.summary : String(error ?? ''), occurredAtMs: now,
-        metadata: { connector: row.connector, action: row.action, attempt: number(row.attempt_count) },
+        metadata: { connector: row.connector, action: row.action, attempt: number(row.attempt_count),
+          ...(/^[a-z][a-z0-9_]{0,63}$/.test(result?.delivery_fallback_reason ?? '')
+            ? { fallbackReason: result.delivery_fallback_reason } : {}) },
       }, now);
     });
   }

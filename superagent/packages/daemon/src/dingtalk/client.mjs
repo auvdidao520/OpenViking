@@ -5,14 +5,15 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DWClient, TOPIC_ROBOT } from 'dingtalk-stream';
 import { safeError, opaqueRef } from '../logger.mjs';
-import { chatId, normalizeDwsMessage, messageId, normalizeMessage, parseChatId, parseMessageTarget } from './events.mjs';
+import { chatId, dwsMayContainMention, normalizeDwsMessage, messageId, normalizeMessage, parseChatId, parseMessageTarget } from './events.mjs';
 import { requestDingTalk, sendGroup } from './api.mjs';
-import { checkDws, downloadDwsMedia, DwsSubscription, queryDws, sendDws } from './dws.mjs';
+import { checkDws, downloadDwsMedia, dwsNotSubmitted, dwsSelfMention, DwsSubscription, queryDws, sendDws, sendDwsDirect, sendDwsFolded } from './dws.mjs';
+import { directChatId, directMessageId, parseDirectMessageTarget, normalizeDirectMessage } from './direct.mjs';
 import { DWS_MEDIA_TIMEOUT_MS } from './limits.mjs';
 import { pruneDwsMedia } from './media.mjs';
 import { loadPolicy } from './policy.mjs';
 import { DingTalkState } from './state.mjs';
-import { dwsChatPage, dwsHistoryPage, dwsMemberPage, dwsQueryGroup } from './queries.mjs';
+import { dwsChatPage, dwsHistoryPage, dwsMemberPage, dwsNativeMemberPage, dwsQueryGroup } from './queries.mjs';
 
 // The SDK reconnects a dropped Stream by itself, every second and silently.
 // One that stays down this long (a reset secret, a disabled app, no network)
@@ -22,6 +23,7 @@ const WATCH_MS = 5_000;
 const DWS_RETRY_MS = 60_000;
 const DWS_NOTICE_AFTER_FAILURES = 3;
 const DWS_QUERY_PAGE_LIMIT = 50;
+const DWS_MENTION_LOOKUP_MS = 3_500;
 // How long a personal send is remembered, so its echo is not taken for speech.
 const DWS_SENT_RETENTION_MS = 6 * 60 * 60 * 1000;
 
@@ -82,7 +84,7 @@ export class DingTalkClient {
     if (policy.dws.sendAs !== 'user') return dwsManifest;
     return { ...dwsManifest, actions: {
       ...manifest.actions,
-      'message.send': { ...manifest.actions['message.send'], content: ['markdown', 'file'] },
+      'message.send': { ...manifest.actions['message.send'], content: ['markdown', 'file'], mentions: true },
       'message.reply': { ...manifest.actions['message.reply'], content: ['markdown', 'file'] },
     } };
   }
@@ -132,8 +134,7 @@ export class DingTalkClient {
 
   // Read only enough pages to satisfy the filtered tool result, within one
   // query budget. Missing/stalled cursors leave the last page partial.
-  async *#queryDwsPages(args, nextArgs = []) {
-    const deadline = Date.now() + this.timeoutMs;
+  async *#queryDwsPages(args, nextArgs = [], deadline = Date.now() + this.timeoutMs) {
     const seen = new Set();
     let cursor;
     for (let n = 0; n < DWS_QUERY_PAGE_LIMIT; n++) {
@@ -186,26 +187,114 @@ export class DingTalkClient {
     return dwsHistoryPage(page, group, this.policy.dws.tenantId);
   }
 
-  async listChatMembers(id, { limit = 100 } = {}) {
+  async #nativeUsers(group, deadline, cap, paginate) {
+    const members = new Map();
+    const seen = new Set();
+    let cursor;
+    for (let n = 0; n < DWS_QUERY_PAGE_LIMIT; n++) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const page = await this.#queryDws(['group', 'members', '--id', group,
+        ...(cursor === undefined ? [] : ['--cursor', cursor])], remaining);
+      const result = dwsNativeMemberPage(page, group, this.policy.dws.userOpenId, Infinity);
+      if (result === null) return members.size ? { members: [...members.values()], has_more: true } : null;
+      for (const member of result.members) {
+        if (members.has(member.user_id) || members.size >= cap) {
+          return { members: [...members.values()], has_more: true };
+        }
+        members.set(member.user_id, member);
+      }
+      if (!result.has_more) return { members: [...members.values()], has_more: false };
+      const next = page.result?.nextCursor;
+      if (!paginate || !['number', 'string'].includes(typeof next) ||
+          !String(next).trim() || String(next) === '0' || seen.has(String(next))) break;
+      cursor = String(next);
+      seen.add(cursor);
+    }
+    return { members: [...members.values()], has_more: true };
+  }
+
+  async listChatMembers(id, { limit = 100, prefer_native_names: preferNativeNames = false, mention_names: mentionNames } = {}) {
     const group = dwsQueryGroup(this.policy, id);
     const users = new Map();
     const bots = new Map();
     let hasMore = false;
     let partial = false;
     let first = true;
-    // Fetch the complete bot bucket once; continue the user cursor only
-    // until enough users are collected or the actual source is exhausted.
-    for await (const page of this.#queryDwsPages(
-      ['+chat-members-list', '--conversation-id', group, '--single-page'], ['--member-types', 'user'])) {
-      const result = dwsMemberPage(first ? page : { ...page, bots: [] }, group, this.policy.dws.userOpenId, Infinity);
-      for (const member of result.members) (member.is_bot ? bots : users).set(member.user_id, member);
-      first = false;
-      partial ||= page.partial === true || (Array.isArray(page.failures) && page.failures.length > 0);
-      hasMore = result.has_more;
-      if (users.size >= limit) break;
+    const deadline = Date.now() + this.timeoutMs;
+    // The action already requested a scoped roster. Match names only after
+    // bounded full user pagination, not from the first 100 mixed entries.
+    const targetNames = preferNativeNames && Array.isArray(mentionNames)
+      ? new Set(mentionNames.map(name => name.trim())) : null;
+    const userCap = targetNames ? 5000 : limit;
+    const fallbackBudget = targetNames ? Math.min(3500, Math.floor(this.timeoutMs / 4)) : 0;
+    let nativeUsersComplete = false;
+    let userSnapshotsConflict = false;
+    let combinedFailed = false;
+    // Incomplete composite results can fall back only to the same authorized
+    // group and the same connector profile, never to the model terminal.
+    const pages = this.#queryDwsPages(
+      ['+chat-members-list', '--conversation-id', group, '--single-page'], ['--member-types', 'user'],
+      deadline - fallbackBudget);
+    try {
+      for (;;) {
+        let step;
+        try { step = await pages.next(); }
+        catch (error) {
+          if (!/^DingTalk DWS query (?:failed|timed out)/.test(error?.message ?? '')) throw error;
+          combinedFailed = true;
+          break;
+        }
+        if (step.done) break;
+        const page = step.value;
+        const result = dwsMemberPage(first ? page : { ...page, bots: [] }, group, this.policy.dws.userOpenId, Infinity);
+        for (const member of result.members) (member.is_bot ? bots : users).set(member.user_id, member);
+        first = false;
+        partial ||= page.partial === true || (page.complete === false && page.hasMore !== true)
+          || (Array.isArray(page.failures) && page.failures.length > 0);
+        hasMore = result.has_more;
+        if (users.size >= userCap) break;
+      }
+    } finally { await pages.return(); }
+    if ((combinedFailed || partial || preferNativeNames === true) && Date.now() < deadline) {
+      const result = await this.#nativeUsers(group, deadline, targetNames ? userCap : Infinity, Boolean(targetNames)).catch(error => {
+        if (combinedFailed || /outside the requested group/.test(error.message)) throw error;
+        return null;
+      });
+      if (result !== null) {
+        if (targetNames && !result.has_more && result.members.length <= userCap) {
+          const nativeIds = new Set(result.members.map(member => member.user_id));
+          // A complete native list can fill an incomplete composite list, but
+          // neither can prove uniqueness when their complete snapshots disagree.
+          const compositeUsersComplete = !combinedFailed && !hasMore && !partial && users.size <= userCap;
+          userSnapshotsConflict = [...users.keys()].some(id => !nativeIds.has(id)) ||
+            (compositeUsersComplete && users.size !== nativeIds.size);
+          nativeUsersComplete = !userSnapshotsConflict;
+        }
+        for (const member of result.members) {
+          const existing = users.get(member.user_id);
+          if (existing || users.size < userCap) {
+            const name = member.name ?? existing?.name ?? null;
+            const aliases = [...new Set([...(member.aliases ?? []), existing?.name].filter(alias => alias && alias !== name))];
+            users.set(member.user_id, { ...member, name, ...(aliases.length ? { aliases } : {}) });
+          }
+        }
+        hasMore ||= result.has_more || result.members.length > userCap;
+        // A native user list cannot replace an unverified bot bucket.
+        partial ||= combinedFailed;
+        combinedFailed = false;
+      }
+    }
+    if (combinedFailed && users.size === 0) throw new Error('DingTalk DWS member query could not finish');
+    if (targetNames) {
+      const members = [...users.values()].filter(member =>
+        [member.name, ...(member.aliases ?? [])].some(name => targetNames.has(name)));
+      const usersIncomplete = userSnapshotsConflict || (!nativeUsersComplete &&
+        (combinedFailed || hasMore || partial || users.size > userCap));
+      return { members: members.slice(0, limit), has_more: usersIncomplete || members.length > limit };
     }
     const members = [...users.values(), ...bots.values()];
-    return { members: members.slice(0, limit), has_more: members.length > limit || hasMore || partial };
+    return { members: members.slice(0, limit), has_more: combinedFailed || hasMore || partial || members.length > limit };
   }
 
   async getMedia({ message_id: id }) {
@@ -226,9 +315,16 @@ export class DingTalkClient {
     }
   }
 
+  directRoute() {
+    const config = this.policy.dws;
+    return config?.directPeerOpenId ? { conversationId: config.directConversationId,
+      peerOpenId: config.directPeerOpenId, selfOpenId: config.selfOpenId, tenantId: config.tenantId } : null;
+  }
+
   startSubscription(onLine, onUnexpectedExit) {
     this.stopping = null;
     this.state = new DingTalkState(this.config.dataDir, this.policy.dws?.profile);
+    this.state.configureDirectRoute(this.directRoute());
     this.onLine = onLine;
     this.onUnexpectedExit = onUnexpectedExit;
     this.dwsFailures = 0;
@@ -244,6 +340,7 @@ export class DingTalkClient {
         });
       }
       this.startDws();
+      if (this.policy.dws.directPeerOpenId) this.startDirectDws();
     }
     this.drain();
     if (this.policy.stream) {
@@ -269,6 +366,60 @@ export class DingTalkClient {
       });
     this.dws = dws;
     dws.start(this.policy.dwsGroups);
+  }
+
+  startDirectDws() {
+    const config = this.policy.dws;
+    const state = this.state;
+    const route = this.directRoute();
+    const subscription = new DwsSubscription(this.registry, config, this.logger, (raw, _group, subscriptionId) => {
+      if (this.directDws !== subscription || this.state !== state || !subscriptionId) return;
+      const event = normalizeDirectMessage(raw, route);
+      if (!event) return;
+      try {
+        if (!state.recordDirectInbound(route, event.message.id)) return;
+      } catch (error) {
+        this.logger.warn('dingtalk_direct_receipt_persist_failed', { error: safeError(error) });
+        return;
+      }
+      this.onLine(JSON.stringify(event));
+    }, (_exit, teardownFailed) => {
+      if (this.directDws !== subscription || this.state !== state) return;
+      this.directDws = null;
+      if (teardownFailed) { this.logger.warn('dingtalk_direct_cleanup_failed'); return; }
+      this.directRetry = setTimeout(() => { if (this.state === state) this.startDirectDws(); }, DWS_RETRY_MS);
+      this.directRetry.unref();
+    });
+    this.directDws = subscription;
+    subscription.startDirect(config.directPeerOpenId);
+  }
+
+  async replyDirect(id, content, key) {
+    const { conversationId, message } = parseDirectMessageTarget(id);
+    const config = this.policy.dws;
+    const route = this.directRoute();
+    if (!route || route.conversationId !== conversationId || content?.type !== 'markdown' ||
+        typeof content.text !== 'string' || !this.state?.hasDirectInbound(route, id)) {
+      throw new Error('DingTalk private reply is not allowed');
+    }
+    if (!this.directDws?.ready) return dwsNotSubmitted('direct_subscription_not_ready');
+    const chat = directChatId(conversationId);
+    if (this.config.dryRun) return { dry_run:true, chat_id:chat };
+    const options = { route, text:content.text, key, cwd:this.config.projectDir,
+      timeoutMs:this.config.sendTimeoutMs ?? 30_000 };
+    const deadline = Date.now() + options.timeoutMs;
+    const card = content.dws_fold === true
+      ? await sendDwsFolded(this.registry, config, { ...options, quote:message })
+      : null;
+    if (card && card.delivery_state !== 'not_submitted') return { chat_id:chat, card_biz_id:card.bizId,
+      ...(card.openMessageId ? { message_id:directMessageId(conversationId, card.openMessageId) } : {}) };
+    if (card) {
+      options.timeoutMs = deadline - Date.now();
+      if (options.timeoutMs <= 0) return dwsNotSubmitted('delivery_time_budget');
+    }
+    const remote = await sendDwsDirect(this.registry, config, options);
+    return { chat_id:chat, message_id:directMessageId(conversationId, remote),
+      ...(card ? { delivery_format: 'markdown', delivery_fallback_reason: card.reason } : {}) };
   }
 
   noteDwsFailure() {
@@ -363,6 +514,7 @@ export class DingTalkClient {
   }
 
   replyMessage({ message_id: id, content, idempotency_key: key }) {
+    if (typeof id === 'string' && id.startsWith('dtp_')) return this.replyDirect(id, content, key);
     const { group, message } = parseMessageTarget(id);
     return this.#sendToGroup(chatId(group), group, content, key, message);
   }
@@ -382,8 +534,7 @@ export class DingTalkClient {
     });
   }
 
-  // Every admitted line goes to the Core at once; the Core decides which wake
-  // the agent.
+  // Preserve the group's delivery order; the Core decides which events wake the agent.
   async stageDws(raw, group, state) {
     if (this.state !== state) return;
     const { selfOpenId, sendAs, tenantId } = this.policy.dws;
@@ -397,6 +548,22 @@ export class DingTalkClient {
       if (this.state !== state || state.isDwsSent(event.message.id, Date.now() - DWS_SENT_RETENTION_MS)) return;
       // The user's own speech from another client is never an input.
       event.data.context_only = true;
+    } else if (sendAs === 'user' && !event.data.addressed &&
+        this.policy.dwsGroups.includes(group) && dwsMayContainMention(raw.content)) {
+      // A flat @ marker may be typed text. Only a matching native metadata
+      // record can turn it into an addressed event. Failure keeps normal delivery.
+      try {
+        const addressed = await dwsSelfMention(this.registry, this.policy.dws, {
+          group, message: raw.message_id, sender: event.actor.id, timeoutMs: DWS_MENTION_LOOKUP_MS,
+        });
+        if (addressed) {
+          event.message.mentions = [{ id: selfOpenId }];
+          event.data.addressed = true;
+        }
+      } catch {
+        this.logger.debug?.('dingtalk_dws_mention_lookup_unavailable', { group: opaqueRef(group) });
+      }
+      if (this.state !== state) return;
     }
     this.onLine(JSON.stringify(event));
   }
@@ -413,14 +580,49 @@ export class DingTalkClient {
     if (route.channel === 'off') throw new Error('DingTalk group is disabled');
     const useDwsUser = route.channel === 'dws' && this.policy.dws.sendAs === 'user';
     const file = content.type === 'file' ? content.path : null;
+    if (content.mentions?.length && (!useDwsUser || message || content.type !== 'markdown')) {
+      throw new Error('DingTalk mentions require a new Markdown message in an enabled DWS group');
+    }
     if (file && !useDwsUser) throw new Error('DingTalk file delivery requires a DWS group with sendAs=user');
+    const foldRequired = content.dws_fold_required === true;
+    const richQuote = content.dws_rich_quote === true;
+    if (richQuote && (!message || foldRequired || content.dws_fold_sections !== undefined)) {
+      throw new Error('A rich DingTalk quote must reference its original message');
+    }
+    const atAll = content.dws_at_all === true;
+    if (atAll && (!useDwsUser || !this.policy.dwsGroups.includes(group) || message || file ||
+        content.type !== 'markdown' || content.mentions?.length || content.dws_fold || foldRequired)) {
+      throw new Error('DingTalk @all is available only for new Markdown posts in explicitly configured DWS user groups');
+    }
+    const canFold = useDwsUser && this.policy.dwsGroups.includes(group) &&
+      content.type === 'markdown' && !content.mentions?.length;
+    if (foldRequired && (!canFold || (message && !content.dws_fold_sections))) {
+      return dwsNotSubmitted('card_route_unsupported');
+    }
     if (this.config.dryRun) return { dry_run: true, chat_id: chat };
     if (useDwsUser) {
       const state = this.state;
-      const sending = sendDws(this.registry, this.policy.dws, {
-        group, message: file ? undefined : message, text: content.text, file, key,
-        cwd: this.config.projectDir, timeoutMs: this.config.sendTimeoutMs ?? 30_000,
-      }).then((id) => {
+      const opts = { group, message: file ? undefined : message, text: content.text, file, key, mentions:content.mentions, atAll,
+        cwd: this.config.projectDir, timeoutMs: this.config.sendTimeoutMs ?? 30_000 };
+      const sending = (async () => {
+        const deadline = Date.now() + opts.timeoutMs;
+        let fallbackReason = richQuote && !canFold ? 'card_route_unsupported' : null;
+        if (canFold && (richQuote || foldRequired)) {
+          const card = await sendDwsFolded(this.registry, this.policy.dws, {
+            ...opts, quote:message, force:foldRequired, sections:content.dws_fold_sections, visible:richQuote,
+          });
+          if (card.delivery_state !== 'not_submitted') return { id:card.openMessageId, card_biz_id:card.bizId };
+          if (foldRequired) return card;
+          fallbackReason = card.reason;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return dwsNotSubmitted('delivery_time_budget');
+        return { id:await sendDws(this.registry, this.policy.dws, { ...opts, timeoutMs:remaining }),
+          ...(fallbackReason ? { delivery_format: 'text', delivery_fallback_reason: fallbackReason } : {}) };
+      })().then((result) => {
+        if (result.delivery_state === 'not_submitted') return result;
+        const { id, card_biz_id, ...delivery } = result;
+        if (!id) return { chat_id:chat, card_biz_id };
         const encoded = messageId(group, id);
         if (state && this.state === state) {
           try {
@@ -429,18 +631,19 @@ export class DingTalkClient {
             this.logger.warn('dingtalk_dws_record_send_failed', { error: safeError(error) });
           }
         }
-        return encoded;
+        return { chat_id:chat, message_id:encoded, ...(card_biz_id ? { card_biz_id } : {}), ...delivery };
       });
       this.dwsSends.set(sending, group);
       try {
-        return { chat_id: chat, message_id: await sending };
+        return await sending;
       } finally {
         this.dwsSends.delete(sending);
       }
     }
     const processQueryKey = await sendGroup({ group, robotCode: this.#credentials.robotCode,
       text: content.text, timeoutMs: this.timeoutMs, token: await this.#accessToken() });
-    return { chat_id: chat, process_query_key: processQueryKey };
+    return { chat_id: chat, process_query_key: processQueryKey,
+      ...(richQuote ? { delivery_format: 'text', delivery_fallback_reason: 'card_route_unsupported' } : {}) };
   }
 
   stop() {
@@ -449,18 +652,26 @@ export class DingTalkClient {
 
   async close() {
     clearTimeout(this.dwsRetry);
+    clearTimeout(this.directRetry);
     clearInterval(this.watch);
-    const { stream, state, dws } = this;
+    const { stream, state, dws, directDws } = this;
+    this.directDws = null;
     this.stream = null;
     this.state = null;
     this.dws = null;
     this.dwsInbound.clear();
-    const [subscription, ...cleanup] = await Promise.allSettled([
-      () => dws?.stop(), () => stream?.disconnect(), () => state?.close(),
+    const results = await Promise.allSettled([
+      () => dws?.stop(), () => directDws?.stop(),
+      () => stream?.disconnect(), () => state?.close(),
     ].map(async (stop) => stop()));
+    const subscriptions = results.slice(0, 2).filter(result => result.status === 'rejected');
+    const cleanup = results.slice(2);
     for (const result of cleanup) {
       if (result.status === 'rejected') this.logger.warn('dingtalk_stop_failed', { error: safeError(result.reason) });
     }
-    if (subscription.status === 'rejected') throw subscription.reason;
+    if (subscriptions.length === 1) throw subscriptions[0].reason;
+    if (subscriptions.length > 1) {
+      throw new AggregateError(subscriptions.map(result => result.reason), 'DingTalk group and private subscriptions did not stop');
+    }
   }
 }

@@ -22,6 +22,39 @@ export function dwsFileLabel(file, id) {
   return `[file name=${JSON.stringify(file.name)} message_id=${id}]`;
 }
 
+// DWS emits an inline Markdown placeholder. A media download verifies
+// the resource against the authenticated message lookup, never text alone.
+const DWS_IMAGE = /\[[^\[\]\r\n]{1,120}\]\(mediaId=([@$][A-Za-z0-9+/_=$@-]{1,511})\)/g;
+
+// Flattened content is only a lookup hint, not identity evidence.
+export function dwsMayContainMention(text) {
+  return typeof text === 'string' && /[@＠]/.test(text.replace(DWS_IMAGE, ''));
+}
+
+export function dwsImageAttachments(text) {
+  if (typeof text !== 'string') return [];
+  const ids = [...new Set([...text.matchAll(DWS_IMAGE)].map(match => match[1]))];
+  return ids.map(id => ({ id, type: 'image' }));
+}
+
+export const dwsImageLabel = id => '[image attachment message_id=' + id + ']';
+
+export function dwsImageText(text, id) {
+  return text.replace(DWS_IMAGE, () => dwsImageLabel(id));
+}
+
+// Flattened placeholders are hints, not authenticated download references.
+export function dwsTextAttachmentHints(attachments) {
+  return attachments.map(attachment => ({ ...attachment, verification: 'text_only' }));
+}
+
+export function dwsResourceKind(ref, imageIds = new Set()) {
+  if (typeof ref?.resourceId !== 'string' || !ref.resourceId || ref.resourceId.length > 512) return null;
+  if (ref.resourceIdType === 'fileId') return 'file';
+  if (ref.resourceIdType === 'mediaId' && (ref.type === 'image' || imageIds.has(ref.resourceId))) return 'image';
+  return null;
+}
+
 // The DingTalk openConversationId of a chat= or message_id= id.
 export function parseChatId(id) {
   const match = /^dtc_([\w-]+)$/.exec(String(id ?? ''));
@@ -82,22 +115,33 @@ export function normalizeDwsMessage(raw, { group, tenantId, selfOpenId, onSkippe
   if (!text) return null;
   const id = messageId(group, raw.message_id);
   const file = dwsFileAttachment(text);
+  const images = file ? [] : dwsImageAttachments(text);
   const quote = raw.quoted_message;
   const quoted = quote?.conversation_id === group && quote.message_id ? quote : null;
   const parent = quoted ? messageId(group, quoted.message_id) : null;
   const quotedFile = dwsFileAttachment(quoted?.content);
-  const body = file ? dwsFileLabel(file, id) : text;
+  const quotedImages = quotedFile ? [] : dwsImageAttachments(quoted?.content);
+  const body = file ? dwsFileLabel(file, id) : images.length ? dwsImageText(text, id) : text;
+  const attachmentHint = quotedFile ? dwsFileLabel(quotedFile, parent)
+    : quotedImages.length ? dwsImageLabel(parent) : null;
+  const attachments = dwsTextAttachmentHints(file ? [file] : images);
   return eventMessage('dingtalk', {
     id: `message:${id}`,
     kind: 'message.created',
     occurred_at: time,
     subject: { type: 'message', id },
     actor: { type: 'user', id: raw.sender_open_dingtalk_id, ...(raw.sender ? { name: raw.sender } : {}) },
-    content: { text: quotedFile ? `${body}\nQuoted ${dwsFileLabel(quotedFile, parent)}` : body,
-      ...(file ? { attachments: [file] } : {}) },
+    content: { text: attachmentHint ? body + '\nQuoted ' + attachmentHint : body,
+      ...(attachments.length ? { attachments } : {}) },
     conversation: { type: 'group', id: chatId(group), tenant_id: tenantId },
-    message: { id, type: file ? 'file' : 'text', mentions: [], ...(parent ? { parent_id: parent } : {}) },
+    message: { id, type: file ? 'file' : images.length ? 'image' : 'text', mentions: [], ...(parent ? { parent_id: parent } : {}) },
     ...(selfOpenId && quoted?.sender_open_dingtalk_id === selfOpenId ? { data: { addressed: true } } : {}),
     reply_route: { action: 'message.reply', input: { message_id: id } },
   });
+}
+
+// Ordinary DWS quotes render as plain text. Detect formatting that cannot be
+// preserved there without silently changing the reply into a new group post.
+export function dwsNeedsRichText(text) {
+  return /^(?:\s{0,3}(?:#{1,6}\s|>\s|\x60{3}|~{3}))|\*\*[^\n*]+\*\*|__[^\n_]+__|!?(?:\[[^\]\n]+\])\([^\n)]+\)|^\s*\|?.*\|\s*:?-{3,}:?\s*(?:\||$)/m.test(text);
 }

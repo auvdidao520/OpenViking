@@ -75,6 +75,41 @@ function setup(t, { ids = ['lark'], run = null, roster = null, liveness = null, 
 }
 
 describe('agent tools', () => {
+  it('deduplicates plain sends and whole DingTalk folded cards separately', async (t) => {
+    const { call, connectors, inbound } = setup(t, { ids: ['lark', 'dingtalk'],
+      run: (_connector, _action, input) => input.content.dws_fold
+        ? { card_biz_id:'folded-one' } : { message_id:'plain-one' } });
+    inbound({ messageId:'om_fold', senderId:OWNER.id });
+    const send = { decision_id:'message:om_fold', source:'dingtalk', chat_id:'dtc_fake',
+      markdown:'A short answer' };
+    await call('send_message', send);
+    await call('send_message', { ...send, dingtalk_folded:true });
+    await call('send_message', { ...send, dingtalk_folded:true });
+    assert.equal(connectors.calls.length, 2);
+    assert.notEqual(connectors.calls[0].input.idempotency_key, connectors.calls[1].input.idempotency_key);
+  });
+  it('selects a rich DingTalk quote without enabling unsolicited folded cards', async (t) => {
+    const { call, connectors, inbound, store } = setup(t, { ids: ['dingtalk'],
+      run: (_connector, _action, input) => {
+        if (input.content.dws_rich_quote) throw new Error('provider response lost');
+        return { message_id: 'dtm_Z3JvdXA.cmVwbHk' };
+      },
+    });
+    const message_id = 'dtm_Z3JvdXA.aW5ib3VuZA';
+    inbound({ source:'dingtalk', messageId:message_id, chatId:'dtc_Z3JvdXA' });
+    const input = { message_id, decision_id:'message:' + message_id };
+    await call('reply_message', { ...input, markdown:'Plain answer' });
+    assert.deepEqual(connectors.calls[0].input.content, { type:'markdown', text:'Plain answer' });
+    const rich = { ...input, markdown:'**Rich answer**' };
+    await assert.rejects(() => call('reply_message', rich), /provider response lost/);
+    assert.deepEqual(connectors.calls[1].input.content, { type:'markdown', text:'**Rich answer**', dws_rich_quote:true });
+    await assert.rejects(() => call('reply_message', rich), /outcome is uncertain/);
+    await assert.rejects(() => call('reply_message', { ...input, markdown:'![image](https://example.test/image.png)',
+      fold_sections:[{ title:'Detail', markdown:'Text' }] }), { code:'invalid_content' });
+    assert.equal(connectors.calls.length, 2, 'invalid explicit cards and uncertain quotes must not send again');
+    assert.deepEqual(store.stats().outbox, { SENT:1, UNCERTAIN:1 });
+  });
+
   it('offers only the tools some configured connector supports', (t) => {
     const names = (service) => service.tools().map((tool) => tool.name);
     const lark = setup(t, { meetingEnabled: true });
@@ -320,6 +355,31 @@ describe('agent tools', () => {
     await call('send_message', { ...input, idempotency_key: 'intentional-second' });
     assert.equal(connectors.calls.length, 2);
     assert.notEqual(connectors.calls[1].input.idempotency_key, sent.idempotency_key);
+  });
+
+
+  it('retries a known not-submitted card but never an uncertain non-idempotent send', async (t) => {
+    let response = { delivery_state: 'not_submitted', reason: 'card_preview_failed' };
+    const { store, call, connectors, inbound } = setup(t, { ids: ['lark', 'dingtalk'],
+      run: () => { if (response instanceof Error) throw response; return response; } });
+    inbound({ messageId:'om_fold', senderId:OWNER.id });
+    const send = { decision_id:'message:om_fold', source:'dingtalk', chat_id:'dtc_fake',
+      markdown:'A short answer', dingtalk_folded:true };
+    await assert.rejects(() => call('send_message', send), /not submitted \(card_preview_failed\)/);
+    assert.deepEqual(store.stats().outbox, { NOT_SUBMITTED: 1 });
+    assert.equal(store.db.prepare("SELECT status FROM cognition_journal WHERE kind = 'outbound'").get().status, 'CANCELLED');
+    response = { card_biz_id: 'folded-one' };
+    const sent = await call('send_message', send);
+    assert.equal(sent.data.card_biz_id, 'folded-one');
+    assert.equal(connectors.calls[0].input.idempotency_key, connectors.calls[1].input.idempotency_key);
+    assert.deepEqual(store.stats().outbox, { SENT: 1 });
+
+    const other = { ...send, markdown: 'Another answer' };
+    response = new Error('provider response lost');
+    await assert.rejects(() => call('send_message', other), /response lost/);
+    response = { card_biz_id: 'should-not-be-sent' };
+    await assert.rejects(() => call('send_message', other), /outcome is uncertain/);
+    assert.equal(connectors.calls.length, 3);
   });
 
   it('retries an uncertain action only where the provider honours the idempotency key', async (t) => {
