@@ -7,7 +7,7 @@ import { DWClient, TOPIC_ROBOT } from 'dingtalk-stream';
 import { safeError, opaqueRef } from '../logger.mjs';
 import { chatId, normalizeDwsMessage, messageId, normalizeMessage, parseChatId, parseMessageTarget } from './events.mjs';
 import { requestDingTalk, sendGroup } from './api.mjs';
-import { checkDws, downloadDwsMedia, DwsSubscription, queryDws, sendDws } from './dws.mjs';
+import { checkDws, downloadDwsMedia, dwsNotSubmitted, DwsSubscription, queryDws, sendDws, sendDwsFolded } from './dws.mjs';
 import { DWS_MEDIA_TIMEOUT_MS } from './limits.mjs';
 import { pruneDwsMedia } from './media.mjs';
 import { loadPolicy } from './policy.mjs';
@@ -414,13 +414,40 @@ export class DingTalkClient {
     const useDwsUser = route.channel === 'dws' && this.policy.dws.sendAs === 'user';
     const file = content.type === 'file' ? content.path : null;
     if (file && !useDwsUser) throw new Error('DingTalk file delivery requires a DWS group with sendAs=user');
+    const foldRequired = content.dws_fold_required === true;
+    const richQuote = content.dws_rich_quote === true;
+    if (richQuote && (!message || foldRequired || content.dws_fold_sections !== undefined)) {
+      throw new Error('A rich DingTalk quote must reference its original message');
+    }
+    const canFold = useDwsUser && this.policy.dwsGroups.includes(group) &&
+      content.type === 'markdown' && !content.mentions?.length;
+    if (foldRequired && (!canFold || (message && !content.dws_fold_sections))) {
+      return dwsNotSubmitted('card_route_unsupported');
+    }
     if (this.config.dryRun) return { dry_run: true, chat_id: chat };
     if (useDwsUser) {
       const state = this.state;
-      const sending = sendDws(this.registry, this.policy.dws, {
-        group, message: file ? undefined : message, text: content.text, file, key,
-        cwd: this.config.projectDir, timeoutMs: this.config.sendTimeoutMs ?? 30_000,
-      }).then((id) => {
+      const opts = { group, message: file ? undefined : message, text: content.text, file, key,
+        cwd: this.config.projectDir, timeoutMs: this.config.sendTimeoutMs ?? 30_000 };
+      const sending = (async () => {
+        const deadline = Date.now() + opts.timeoutMs;
+        let fallbackReason = richQuote && !canFold ? 'card_route_unsupported' : null;
+        if (canFold && (richQuote || foldRequired)) {
+          const card = await sendDwsFolded(this.registry, this.policy.dws, {
+            ...opts, quote:message, force:foldRequired, sections:content.dws_fold_sections, visible:richQuote,
+          });
+          if (card.delivery_state !== 'not_submitted') return { id:card.openMessageId, card_biz_id:card.bizId };
+          if (foldRequired) return card;
+          fallbackReason = card.reason;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return dwsNotSubmitted('delivery_time_budget');
+        return { id:await sendDws(this.registry, this.policy.dws, { ...opts, timeoutMs:remaining }),
+          ...(fallbackReason ? { delivery_format: 'text', delivery_fallback_reason: fallbackReason } : {}) };
+      })().then((result) => {
+        if (result.delivery_state === 'not_submitted') return result;
+        const { id, card_biz_id, ...delivery } = result;
+        if (!id) return { chat_id:chat, card_biz_id };
         const encoded = messageId(group, id);
         if (state && this.state === state) {
           try {
@@ -429,18 +456,19 @@ export class DingTalkClient {
             this.logger.warn('dingtalk_dws_record_send_failed', { error: safeError(error) });
           }
         }
-        return encoded;
+        return { chat_id:chat, message_id:encoded, ...(card_biz_id ? { card_biz_id } : {}), ...delivery };
       });
       this.dwsSends.set(sending, group);
       try {
-        return { chat_id: chat, message_id: await sending };
+        return await sending;
       } finally {
         this.dwsSends.delete(sending);
       }
     }
     const processQueryKey = await sendGroup({ group, robotCode: this.#credentials.robotCode,
       text: content.text, timeoutMs: this.timeoutMs, token: await this.#accessToken() });
-    return { chat_id: chat, process_query_key: processQueryKey };
+    return { chat_id: chat, process_query_key: processQueryKey,
+      ...(richQuote ? { delivery_format: 'text', delivery_fallback_reason: 'card_route_unsupported' } : {}) };
   }
 
   stop() {

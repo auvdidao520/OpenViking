@@ -11,6 +11,7 @@ import { sanitizeNonArkChildEnv, terminateProcessTree } from '../process-utils.m
 import { safeError } from '../logger.mjs';
 import { applyDwsEnv } from '../dws-env.mjs';
 import { preparePrivateDirectory } from '../private-temp.mjs';
+import { acceptedCard, buildFoldedReply, cardCreateArgs, cardFinishArgs, checkCreatePreview, checkFinished, normalizeDingTalkMarkdown } from './folded-reply.mjs';
 
 export const DWS_EVENT = 'user_im_message_receive_group';
 export const DWS_ALL_GROUPS = 'user_im_message_receive_group_all';
@@ -263,7 +264,7 @@ const INLINE_IMAGE = /!\[([^\]]*)\]\(\s*(?:<([^>\r\n]+)>|([^\s)]+))(?:[ \t]+"[^"
 const REMOTE_IMAGE = /^(?:https?:\/\/|mediaid:.)|^[@$][^/\\]+$/i;
 
 export function markdownForDws(text) {
-  return text.replace(INLINE_IMAGE, (whole, alt, angleTarget, target) =>
+  return normalizeDingTalkMarkdown(text).replace(INLINE_IMAGE, (whole, alt, angleTarget, target) =>
     REMOTE_IMAGE.test(angleTarget ?? target) ? whole : alt);
 }
 
@@ -287,6 +288,45 @@ export async function sendDws(registry, config, { group, message, text, file, ke
   const id = response?.openMessageId ?? response?.messageId;
   if (response?.deliveryStatus !== 'delivered' || !id) throw new Error('DingTalk DWS did not confirm delivery');
   return id;
+}
+
+export const dwsNotSubmitted = reason => ({ delivery_state: 'not_submitted', reason });
+
+export async function sendDwsFolded(registry, config, { group, quote, text, key, cwd, timeoutMs, force = false, sections, visible = false }) {
+  const card = buildFoldedReply(text, { force, sections, visible });
+  if (card.kind !== 'folded-card') return dwsNotSubmitted('card_format_unsupported');
+  return sendDwsCard(registry, config, { group, quote, key, cwd, timeoutMs, card });
+}
+
+async function sendDwsCard(registry, config, options) {
+  const delivery = await createDwsCard(registry, config, options);
+  if (delivery.delivery_state === 'not_submitted') return delivery;
+  const { created, invoke, deadline } = delivery;
+  const finish = cardFinishArgs(created.bizId, options.card.surfaceId, options.card.bodyIds);
+  if (deadline <= Date.now()) throw new Error('DingTalk card completion timed out; do not resend');
+  checkFinished(await invoke([...finish.args,'--yes'], finish.input, 'query'), created.bizId);
+  return created;
+}
+
+async function createDwsCard(registry, config, { group, quote, key, cwd, timeoutMs, card }) {
+  if (config.sendAs !== 'user' || typeof key !== 'string' || key.trim() === '' ||
+      typeof group !== 'string' || !group) {
+    throw new Error('DingTalk card route is not authorized');
+  }
+  const target = { group, quote, card };
+  const args = cardCreateArgs(target);
+  const deadline = Date.now() + timeoutMs;
+  const invoke = (args, input, operation) => runDwsJson(registry, config, args, {
+    cwd, input, operation, timeoutMs:Math.max(1, deadline - Date.now()),
+  });
+  // A failed preview cannot have written anything; keep the previous reply path.
+  try { checkCreatePreview(await invoke([...args,'--dry-run'], card.input, 'query'), target); }
+  catch { return dwsNotSubmitted('card_preview_failed'); }
+  if (deadline - Date.now() < 1500) return dwsNotSubmitted('card_time_budget');
+  // Core marks this action non-idempotent before this call. Never create again
+  // or fall back to Markdown if the provider may already have accepted it.
+  const created = acceptedCard(await invoke([...args,'--yes'], card.input, 'query'), target);
+  return { created, invoke, deadline };
 }
 
 // DWS wait-delivery supports text only. Poll the existing file send task

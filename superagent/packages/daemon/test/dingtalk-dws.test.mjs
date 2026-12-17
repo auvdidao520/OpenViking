@@ -27,6 +27,76 @@ const fixture = {
   event_time: 1_795_593_200_000,
 };
 
+test('DWS rich quote keeps its authenticated destination and falls back only to the original quote', async () => {
+  const calls = [];
+  let correctQuote = false;
+  let finishOk = true;
+  const client = new DingTalkClient({ sendTimeoutMs: 6000 }, { async run(_bin, args) {
+    calls.push(args);
+    const data = args.includes('--dry-run') ? {
+      tool: 'create_and_send_a2ui_card', dry_run: true, executed: false,
+      arguments: { flowStatus: 'PROCESSING', supportForward: false, openConversationId: group,
+        replyTo: { referenceOpenMessageId: correctQuote ? fixture.message_id : 'different' } },
+    } : args.includes('send-a2ui-card')
+      ? { success: true, result: { bizId: 'card-1', openConversationId: group, openMessageId: 'sent-card' } }
+      : args.includes('+messages-reply') ? { deliveryStatus: 'delivered', openMessageId: 'plain-reply' }
+        : { success: finishOk, result: { bizId: 'card-1', flowStatus: 'FINISH' } };
+    return { code: 0, stdout: JSON.stringify(data) };
+  } });
+  client.policy = parsePolicy({ defaultChannel: 'off',
+    dws: { ...config, sendAs: 'user', userOpenId: 'owner-open-id' },
+    groups: { [group]: { channel: 'dws' } } });
+  const input = { idempotency_key: 'test-key', message_id: messageId(group, fixture.message_id),
+    content: { type: 'markdown', text: '**Result**', dws_rich_quote: true } };
+  assert.deepEqual(await client.replyMessage(input), {
+    chat_id: chatId(group), message_id: messageId(group, 'plain-reply'),
+    delivery_format: 'text', delivery_fallback_reason: 'card_preview_failed',
+  });
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0].includes('--dry-run'));
+  assert.ok(calls[1].includes('+messages-reply'));
+  assert.equal(calls[1][calls[1].indexOf('--message-id') + 1], fixture.message_id);
+  correctQuote = true;
+  assert.deepEqual(await client.replyMessage(input), {
+    chat_id: chatId(group), message_id: messageId(group, 'sent-card'), card_biz_id: 'card-1',
+  });
+  assert.deepEqual(calls.slice(2).map(args => args[4]), ['send-a2ui-card', 'send-a2ui-card', 'update-a2ui-card']);
+  assert.equal(calls[3][calls[3].indexOf('--reference-open-message-id') + 1], fixture.message_id);
+  finishOk = false;
+  const before = calls.length;
+  await assert.rejects(client.replyMessage(input), /did not confirm card completion/);
+  assert.equal(calls.length, before + 3);
+  assert.ok(calls.at(-1).includes('update-a2ui-card'));
+  correctQuote = false;
+  const required = { ...input, content: { ...input.content, dws_rich_quote: false, dws_fold_required: true,
+    dws_fold_sections: [{ title: 'Detail', markdown: 'Fixture section' }] } };
+  assert.deepEqual(await client.replyMessage(required), { delivery_state: 'not_submitted', reason: 'card_preview_failed' });
+  assert.equal(calls.length, before + 4, 'preview rejection must not execute or fall back for an explicit card');
+});
+
+test('DingTalk automatic rich replies preserve non-card routes', async () => {
+  const input = { idempotency_key: 'test-key', message_id: messageId(group, fixture.message_id),
+    content: { type: 'markdown', text: '**Result**', dws_rich_quote: true } };
+  const calls = [];
+  const client = new DingTalkClient({}, { async run(_bin, args) {
+    calls.push(args);
+    return { code:0, stdout:JSON.stringify({ deliveryStatus:'delivered', openMessageId:'plain-reply' }) };
+  } });
+  client.policy = parsePolicy({ dws: { ...config, allGroups:true, sendAs:'user', userOpenId:'owner' } });
+  assert.deepEqual(await client.replyMessage(input), {
+    chat_id:chatId(group), message_id:messageId(group,'plain-reply'),
+    delivery_format:'text', delivery_fallback_reason:'card_route_unsupported',
+  });
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].includes('+messages-reply'));
+
+  for (const policy of [{}, { dws:{ ...config, allGroups:true, sendAs:'robot' } }]) {
+    const dry = new DingTalkClient({ dryRun:true });
+    dry.policy = parsePolicy(policy);
+    assert.deepEqual(await dry.replyMessage(input), { dry_run:true, chat_id:chatId(group) });
+  }
+});
+
 test('DWS file and its quoted request preserve the exact file message ID', () => {
   const content = '[文件] paper.pdf fileId: paper-resource';
   const file = normalizeDwsMessage({ ...fixture, content }, { group, tenantId: config.tenantId });
